@@ -1,0 +1,1278 @@
+import os
+import json
+import time
+import numpy as np
+from tqdm import tqdm
+from pathlib import Path
+from datetime import datetime
+import matplotlib.pyplot as plt
+from collections import defaultdict
+
+import torch
+from torch.amp import autocast, GradScaler
+
+from ..loss import CLoss
+from .metrics import calculate_graph_metrics, calculate_node_metrics
+from .results import evaluate_model
+from .constants import BASE_DIR
+from ..data.data import create_data_loader, extract_antigens_from_dataset
+from ..model.base import get_model, EpiCoverBase
+from ..model.scheduler import get_scheduler
+
+torch.set_num_threads(12)
+
+def check_for_nan_inf(tensor, name="tensor"):
+    """Check for NaN or Inf values in tensor and raise error if found."""
+    if torch.isnan(tensor).any():
+        raise ValueError(f"NaN detected in {name}")
+    if torch.isinf(tensor).any():
+        raise ValueError(f"Inf detected in {name}")
+
+def format_loss_info(loss_dict, prefix=""):
+    """
+    Format loss information from loss_dict for display.
+    
+    Args:
+        loss_dict: Dictionary containing loss components
+        prefix: Prefix for the output string
+        
+    Returns:
+        Formatted string with loss breakdown
+    """
+    main_info = f"{prefix}Total: {loss_dict['loss/total']:.4f}, " \
+                f"Region: {loss_dict['loss/region']:.4f}, " \
+                f"Node: {loss_dict['loss/node']:.4f}"
+    
+    additional_info = []
+    if loss_dict.get('loss/cls', 0) > 0:
+        additional_info.append(f"Cls: {loss_dict['loss/cls']:.4f}, Reg: {loss_dict['loss/reg']:.4f}")
+    if loss_dict.get('loss/consistency', 0) > 0:
+        additional_info.append(f"Consistency: {loss_dict['loss/consistency']:.4f}")
+    if 'loss/p_std' in loss_dict:
+        additional_info.append(f"RegionDiv: {loss_dict.get('loss/region_div', 0):.4f}, "
+                               f"p_std: {loss_dict['loss/p_std']:.4f}")
+    
+    if additional_info:
+        return main_info + "\n" + prefix + "  " + ", ".join(additional_info)
+    return main_info
+
+def _group_ids(batch, device):
+    """Map each region in the batch to an integer id for its antigen."""
+    pdb = getattr(batch, "pdb_id", None)
+    chain = getattr(batch, "chain_id", None)
+    if pdb is None:
+        return None
+    if chain is None:
+        chain = [""] * len(pdb)
+    lookup, ids = {}, []
+    for p, c in zip(pdb, chain):
+        key = f"{p}_{c}"
+        ids.append(lookup.setdefault(key, len(lookup)))
+    import torch as _torch
+    return _torch.tensor(ids, dtype=_torch.long, device=device)
+
+
+def _cover_ids(model, batch, device, criterion):
+    """Cover groups for the anti-degeneracy term, or None when it is not needed.
+
+    Reconstructing the cover is a Python loop over every node in the batch, so
+    it is skipped unless the term is weighted or explicitly being logged.
+    """
+    if criterion is None:
+        return None
+    if (getattr(criterion, 'region_div_weight', 0.0) <= 0
+            and not getattr(criterion, 'region_div_log', False)):
+        return None
+    return model._cover_groups(batch, device)
+
+
+def _div_preds(model, batch, criterion):
+    """Node logits from a dropout-free pass, for the anti-degeneracy term.
+
+    Dropout is applied per node, and a residue's regions are separate graphs,
+    so in training mode the same residue is scored under a different mask in
+    every region it belongs to. That inflates the within-residue spread the
+    term is supposed to act on (0.092 in training mode against 0.021 in eval
+    mode on the same weights at dropout 0.4), and the hinge would be satisfied
+    by mask noise rather than by any real differentiation between regions.
+    Running the term on an eval-mode pass makes it act on exactly the quantity
+    that gets reported. Gradients still flow: dropout in eval mode is the
+    identity and batch norm uses its running statistics.
+    """
+    if criterion is None or not getattr(criterion, 'region_div_eval_pass', False):
+        return None
+    if getattr(criterion, 'region_div_weight', 0.0) <= 0:
+        return None
+    if not model.training:
+        return None   # validation already runs dropout-free; reuse that pass
+    was_training = model.training
+    model.eval()
+    try:
+        return model(batch)['node_preds']
+    finally:
+        if was_training:
+            model.train()
+
+
+# the 95th percentile of epitope residues covered by one region; dividing by
+# a constant keeps the target in the range the regression head expects
+# without reintroducing a per-antigen denominator
+COUNT_SCALE = 20.0
+
+
+def _region_target(batch, mode):
+    """The region head's regression target.
+
+    'recall', the stock choice, is covered_epitope / TOTAL epitope of the
+    antigen -- the denominator is a global quantity the region cannot see, so
+    two regions covering the same eight epitope residues get different targets
+    depending on how many epitopes the whole antigen has. That is what makes
+    the target reachable by a shortcut: a region that can read its peers can
+    estimate the denominator and so its own share, without learning anything
+    transferable about what an epitope region looks like. Cross-region
+    attention does exactly that, and it peaks at half the epochs on a lower
+    training score and a worse test score.
+
+    'precision' is covered_epitope / covered_residues: local, absolute, and
+    computable from the region alone. No peer helps, so the shortcut no longer
+    aligns with the target. It is also the better match for how the score is
+    used at inference, where (max_j g_j)^beta acts as a confidence gate on how
+    PURE the best region is, not on what share of the antigen it holds.
+    """
+    if mode == 'count':
+        # Absolute epitope residues covered, rescaled to roughly [0, 1] by a
+        # FIXED constant. This is the synthesis the two previous arms point to:
+        # like precision it has no antigen-level denominator, so reading peers
+        # cannot help compute it and the shortcut is closed; unlike precision it
+        # grows with how much epitope the region captures, which is what
+        # (max_j g_j)^beta is used for at inference. precision * num_nodes
+        # recovers the count from fields already in the cache.
+        pr = getattr(batch, 'precision', None)
+        if pr is None:
+            raise ValueError('--region_target count but the batch carries none')
+        n = torch.bincount(batch.batch, minlength=batch.y.numel()).to(pr.dtype)
+        return (pr.to(batch.y.dtype).view_as(batch.y) * n.view_as(batch.y)
+                / COUNT_SCALE).clamp(0.0, 1.0)
+    if mode == 'precision':
+        pr = getattr(batch, 'precision', None)
+        if pr is None:
+            raise ValueError('--region_target precision but the batch carries none')
+        return pr.to(batch.y.dtype).view_as(batch.y)
+    return batch.y
+
+
+class Trainer:
+    # default so the attribute exists even when the criterion branch that
+    # sets it from args is not taken
+    region_target = 'recall'
+
+    """
+    Trainer class for EpiCoverBase model with comprehensive training and evaluation.
+    
+    Features:
+    - Early stopping with patience
+    - Model checkpointing (best AUPRC and best F1)
+    - Mixed precision training
+    - Comprehensive metrics calculation
+    - Learning rate scheduling
+    """
+
+    @staticmethod
+    def convert_to_serializable(obj):
+        """Convert numpy/torch types to Python native types for JSON serialization."""
+        if isinstance(obj, dict):
+            return {k: Trainer.convert_to_serializable(v) for k, v in obj.items()}
+        elif isinstance(obj, list):
+            return [Trainer.convert_to_serializable(item) for item in obj]
+        elif isinstance(obj, (np.float32, np.float64)):
+            return float(obj)
+        elif isinstance(obj, (np.int32, np.int64)):
+            return int(obj)
+        elif hasattr(obj, 'item'):  # For torch tensors and numpy scalars
+            return obj.item()
+        else:
+            return obj
+
+    def __init__(self, args):
+        """
+        Initialize Trainer with datasets, model, and hyperparameters.
+        
+        Args:
+            args: Argument namespace containing all training parameters
+        """
+        self.args = args
+        
+        # Set device
+        self.device = torch.device(f"cuda:{args.device_id}" if torch.cuda.is_available() else "cpu")
+        print(f"[INFO] Using device: {self.device}")
+        
+        # Create data loaders
+        use_embeddings2 = False if args.encoder == "esmc" else True
+        start_time = time.time()
+        
+        # Handle validation split option
+        use_val_split = getattr(args, 'val', False)
+        
+        # Skip data loading for k_optimization mode if not using val split
+        if getattr(args, 'mode', 'train') == 'k_optimization' and not use_val_split:
+            # For k_optimization mode without val split, we don't need to load all data
+            self.train_loader = None
+            self.val_loader = None
+            self.test_loader = None
+            print(f"[INFO] K-optimization mode: Data loaders will be created on demand")
+        else:
+            data_loaders = create_data_loader(
+                radii=args.radii,
+                batch_size=args.batch_size,
+                undersample=args.undersample,
+                zero_ratio=args.zero_ratio,
+                seed=(args.split_seed if getattr(args, 'split_seed', None) is not None
+                      else args.seed),
+                use_embeddings2=use_embeddings2,
+                val=use_val_split,
+                # The cover-attention node head is an identity unless a batch
+                # holds several regions of the same antigen, so it implies
+                # grouped batching whether or not the flag was passed.
+                group_batches=(getattr(args, 'group_batches', False)
+                               or getattr(args, 'node_head', 'independent') == 'cover_attn'),
+                low_mem=getattr(args, 'low_mem', False),
+                regions_per_protein=getattr(args, 'regions_per_protein', 8),
+                verbose=True
+            )
+            
+            if use_val_split:
+                self.train_loader, self.val_loader, self.test_loader = data_loaders
+                print(f"[INFO] Using separate validation set (8:2 split from train)")
+            else:
+                self.train_loader, self.test_loader = data_loaders
+                self.val_loader = self.test_loader
+                print(f"[INFO] Using test set as validation set")
+            
+            end_time = time.time()
+            print(f"[INFO] Data loading time: {end_time - start_time:.2f} seconds")
+            
+            print(f"[INFO] Train samples: {len(self.train_loader.dataset)}")
+            if use_val_split:
+                print(f"[INFO] Val samples: {len(self.val_loader.dataset)}")
+            print(f"[INFO] Test samples: {len(self.test_loader.dataset)}")
+
+        # Create directories
+        timestamp = getattr(args, 'timestamp', None)
+        if timestamp is None:
+            timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        
+        self.results_dir = Path(f"{BASE_DIR}/results/base/{timestamp}")
+        self.results_dir.mkdir(parents=True, exist_ok=True)
+        self.model_dir = Path(f"{BASE_DIR}/models/base/{timestamp}")
+        self.model_dir.mkdir(parents=True, exist_ok=True)
+        
+        # Record the val/test antigen split so later inference-time experiments
+        # can reuse exactly the proteins this run held out.
+        if self.val_loader is not None and self.val_loader is not self.test_loader:
+            import json as _json
+            from ..data.data import extract_antigens_from_dataset as _extract
+            _split = {
+                "seed": getattr(args, "seed", None),
+                "split_seed": (getattr(args, "split_seed", None)
+                               if getattr(args, "split_seed", None) is not None
+                               else getattr(args, "seed", None)),
+                "val_antigens": [list(a) for a in _extract(self.val_loader.dataset)],
+                "train_antigens": [list(a) for a in _extract(self.train_loader.dataset)],
+            }
+            with open(self.results_dir / "val_split.json", "w") as _f:
+                _json.dump(_split, _f, indent=2)
+            print(f"[INFO] Saved val split ({len(_split['val_antigens'])} val antigens) "
+                  f"to {self.results_dir / 'val_split.json'}")
+
+        # Model save paths
+        self.best_auprc_model_path = Path(self.model_dir / "best_auprc_model.bin")
+        self.best_mcc_model_path = Path(self.model_dir / "best_mcc_model.bin")
+        self.last_model_path = Path(self.model_dir / "last_model.bin")
+        
+        # Initialize model using the flexible model loader (only for training modes)
+        if getattr(args, 'mode', 'train') != 'k_optimization':
+            self.model = get_model(args)
+        else:
+            self.model = None  # Will be loaded from checkpoint for k_optimization
+        
+        # Store finetune configuration for later use
+        self.is_finetune_mode = getattr(args, 'mode', 'train') == 'finetune'
+        
+        # Initialize optimizer (only for training modes)
+        if getattr(args, 'mode', 'train') not in ['k_optimization', 'eval']:
+            self.optimizer = torch.optim.AdamW(
+                self.model.parameters(), 
+                lr=args.lr, 
+                weight_decay=args.weight_decay
+            )
+            
+            # Initialize scheduler
+            self.scheduler = get_scheduler(
+                args=args,
+                optimizer=self.optimizer,
+                num_samples=len(self.train_loader.dataset) if self.train_loader else 1000
+            )
+            
+            # Initialize loss function
+            self.criterion = CLoss(
+                region_loss_type=args.region_loss_type,
+                region_weight=args.region_weight,
+                node_loss_type=args.node_loss_type,
+                node_loss_weight=args.node_loss_weight,
+                consistency_weight=args.consistency_weight,
+                consistency_type=args.consistency_type,
+                threshold=args.threshold,
+                label_smoothing=args.label_smoothing,
+                gradnorm=getattr(args, 'gradnorm', False),
+                gradnorm_alpha=getattr(args, 'gradnorm_alpha', 1.5),
+                **{k: v for k, v in vars(args).items() if k in ['alpha', 'pos_weight', 'reg_weight', 'gamma_high_cls', 'cls_type', 'regression_type', 'weight_mode']},
+                **({'sigma': getattr(args, 'rank_sigma', 1.0)}
+                   if args.region_loss_type == 'rank' else {}),
+                **({'prior': getattr(args, 'region_pu_prior', 0.594)}
+                   if args.region_loss_type == 'region_nnpu' else {}),
+                **({'prior': getattr(args, 'pu_prior', 0.275)}
+                   if args.node_loss_type == 'nnpu' else {}),
+                node_smooth_weight=getattr(args, 'node_smooth_weight', 0.0),
+                node_smooth_type=getattr(args, 'node_smooth_type', 'tv'),
+                node_subsample=getattr(args, 'node_subsample', 1.0),
+                region_div_weight=getattr(args, 'region_div_weight', 0.0),
+                region_div_target=getattr(args, 'region_div_target', 0.10),
+                region_div_log=getattr(args, 'region_div_log', False),
+                region_div_eval_pass=not getattr(args, 'region_div_train_pass', False)
+            )
+            
+            self.region_target = getattr(args, 'region_target', 'recall')
+
+            # GradNorm parameters
+            self.gradnorm_enabled = getattr(args, 'gradnorm', False)
+            self.gradnorm_update_freq = getattr(args, 'gradnorm_update_freq', 10)
+            self.gradnorm_step_counter = 0
+            
+            if self.gradnorm_enabled:
+                print(f"[INFO] GradNorm enabled with alpha={getattr(args, 'gradnorm_alpha', 1.5)}, update frequency={self.gradnorm_update_freq}")
+                # Initialize optimizer for task weights
+                if hasattr(self.criterion, 'log_w_region') and hasattr(self.criterion, 'log_w_node'):
+                    self.task_weight_optimizer = torch.optim.Adam([
+                        self.criterion.log_w_region,
+                        self.criterion.log_w_node
+                    ], lr=0.025)  # Higher learning rate for task weights
+                    print(f"[INFO] GradNorm task weight optimizer initialized")
+                else:
+                    print(f"[WARNING] GradNorm enabled but task weight parameters not found in criterion")
+                    self.gradnorm_enabled = False
+        else:
+            self.optimizer = None
+            self.scheduler = None
+            self.criterion = None
+            self.gradnorm_enabled = False
+        
+        # Mixed precision setup
+        self.mixed_precision = args.mixed_precision
+        if self.mixed_precision and getattr(args, 'mode', 'train') not in ['k_optimization', 'eval']:
+            self.scaler = GradScaler('cuda')
+            print("[INFO] Using mixed precision training")
+        else:
+            self.scaler = None
+            if getattr(args, 'mode', 'train') not in ['k_optimization', 'eval']:
+                print("[INFO] Using full precision training")
+        
+        # Training parameters
+        self.patience = args.patience
+        self.threshold = args.threshold
+        self.log_steps = 50
+        self.max_grad_norm = getattr(args, 'max_grad_norm', 1.0)  # Gradient clipping threshold
+                 
+        # Training history
+        self.train_history = []
+        self.val_history = []
+        
+        # Save configuration (skip for k_optimization mode)
+        if not self.is_finetune_mode and getattr(args, 'mode', 'train') != 'k_optimization':
+            self.save_config()
+            
+        self.best_threshold = None
+
+    def train(self):
+        """Train the model with early stopping and checkpointing."""
+        print("[INFO] Starting training...")
+        
+        self.model.to(self.device)
+        # Also move loss function to device (important for GradNorm parameters)
+        self.criterion.to(self.device)
+                
+        # Print model info
+        self.model.print_param_count()
+        
+        # Initialize tracking variables
+        best_val_auprc = 0.0
+        best_val_mcc = 0.0
+        patience_counter = -5 # 5 epochs avoid stopping too early
+        start_time = time.time()
+        
+        for epoch in range(self.args.num_epoch):
+            print(f"\n=== Epoch {epoch + 1}/{self.args.num_epoch} ===")
+            
+            # Training phase
+            train_metrics = self._train_epoch(epoch)
+            self.train_history.append(train_metrics)
+            
+            # Validation phase
+            if self.val_loader:
+                val_metrics = self._validate_epoch(epoch)
+                self.val_history.append(val_metrics)
+                
+                # Check for improvement
+                current_auprc = val_metrics['node_auprc']
+                current_mcc = val_metrics['graph_mcc']
+                
+                improved = False
+                
+                # Save best AUPRC model
+                if current_auprc > best_val_auprc:
+                    best_val_auprc = current_auprc
+                    print(f"[INFO] New best AUPRC: {best_val_auprc:.4f} - Model saved")
+                    self.model.save(self.best_auprc_model_path, threshold=val_metrics['threshold'])
+                    improved = True
+                
+                # Save best F1 model
+                if current_mcc > best_val_mcc:
+                    best_val_mcc = current_mcc
+                    print(f"[INFO] New best MCC: {best_val_mcc:.4f} - Model saved")
+                    self.model.save(self.best_mcc_model_path, threshold=val_metrics['threshold'])
+                    self.best_threshold = val_metrics['threshold']
+                    improved = True
+                
+                # Early stopping logic
+                if improved:
+                    patience_counter = 0
+                else:
+                    patience_counter += 1
+                    print(f"[INFO] No improvement for {patience_counter}/{self.patience} epochs")
+                
+                if patience_counter >= self.patience:
+                    print(f"[INFO] Early stopping triggered after {epoch + 1} epochs")
+                    break
+            
+            # Save last model
+            self.model.save(self.last_model_path)
+        
+        end_time = time.time()
+        print(f"\n[INFO] Training completed for {end_time - start_time:.2f} seconds")
+        print(f"[INFO] Best validation AUPRC: {best_val_auprc:.4f}")
+        print(f"[INFO] Best validation MCC: {best_val_mcc:.4f}")
+        
+        # Save training history
+        self._save_training_history()
+        
+        # K-value optimization on validation set if available
+        use_val_split = getattr(self.args, 'val', False)
+        optimal_k = self.args.k  # Default k value
+        
+        if use_val_split:
+            print("\n" + "="*80)
+            print("[INFO] Finding optimal K value on validation set...")
+            print(f"[INFO] Default k value: {self.args.k}")
+            optimal_k = self._find_optimal_k()
+            if optimal_k != self.args.k:
+                print(f"[INFO] Optimal k ({optimal_k}) differs from default k ({self.args.k})")
+            else:
+                print(f"[INFO] Optimal k ({optimal_k}) matches default k")
+            print("="*80)
+        else:
+            print(f"\n[INFO] No validation split enabled. Using default k={optimal_k} for test evaluation.")
+        
+        # Evaluate the model with optimal k
+        print("\n" + "="*80)
+        print(f"[INFO] Evaluating best AUPRC model on test set (k={optimal_k})...")
+        results = evaluate_model(
+            model_path=self.best_auprc_model_path,
+            device_id=self.args.device_id,
+            radius=self.args.radius,
+            threshold=self.best_threshold,
+            k=optimal_k,
+            verbose=True,
+            split="test",
+            encoder=self.args.encoder
+        )
+        
+        print("="*80)
+        print(f"\n[INFO] Evaluating best MCC model on test set (k={optimal_k})...")
+        results = evaluate_model(
+            model_path=self.best_mcc_model_path,
+            device_id=self.args.device_id,
+            radius=self.args.radius,
+            threshold=self.best_threshold,
+            k=optimal_k,
+            verbose=True,
+            split="test",
+            encoder=self.args.encoder
+        )
+    
+    def finetune(self, pretrained_model_path=None):
+        """
+        Finetune the node prediction parameters of the model.
+        
+        Args:
+            pretrained_model_path: Path to pretrained model. If None, uses best_auprc_model_path
+        """
+        print("[INFO] Starting finetuning...")
+        
+        # Load pretrained model
+        if pretrained_model_path is None:
+            # Prefer AUPRC model, fallback to MCC model
+            if self.best_mcc_model_path.exists():
+                pretrained_model_path = self.best_mcc_model_path
+                print(f"[INFO] Using best MCC model for finetuning")
+            elif self.best_auprc_model_path.exists():
+                pretrained_model_path = self.best_auprc_model_path
+                print(f"[INFO] Using best AUPRC model for finetuning")
+            else:
+                raise FileNotFoundError(
+                    f"No pretrained model found. Please train the model first or provide a pretrained_model_path.\n"
+                    f"Expected paths: {self.best_auprc_model_path} or {self.best_mcc_model_path}"
+                )
+        else:
+            # Convert string path to Path object if needed
+            pretrained_model_path = Path(pretrained_model_path)
+        
+        if not pretrained_model_path.exists():
+            raise FileNotFoundError(f"Pretrained model not found at {pretrained_model_path}")
+        
+        print(f"[INFO] Loading pretrained model from {pretrained_model_path}")
+        self.model, loaded_threshold = EpiCoverBase.load(pretrained_model_path, device=self.device)
+        print(f"[INFO] Loaded model with threshold: {loaded_threshold}")
+        
+        # Freeze all parameters first
+        for param in self.model.parameters():
+            param.requires_grad = False
+        
+        # Unfreeze specific modules for node prediction
+        trainable_modules = ['node_gate', 'node_classifier']
+        trainable_params = []
+        frozen_params = []
+        
+        print("[INFO] Setting trainable parameters:")
+        for name, param in self.model.named_parameters():
+            is_trainable = False
+            for module_name in trainable_modules:
+                if module_name in name:
+                    param.requires_grad = True
+                    is_trainable = True
+                    trainable_params.append(param)
+                    print(f"  - {name} (trainable)")
+                    break
+            
+            if not is_trainable:
+                frozen_params.append(param)
+        
+        print(f"[INFO] Trainable parameters: {len(trainable_params)}")
+        print(f"[INFO] Frozen parameters: {len(frozen_params)}")
+                
+        # Print model info
+        self.model.print_param_count()
+        
+        if len(trainable_params) == 0:
+            raise ValueError("No trainable parameters found! Check trainable_modules list.")
+        
+        # Reinitialize optimizer with only trainable parameters
+        self.optimizer = torch.optim.AdamW(
+            trainable_params,
+            lr=self.args.lr * 0.1,  # Use smaller learning rate for finetuning
+            weight_decay=self.args.weight_decay
+        )
+        
+        # Reinitialize scheduler
+        self.args.schedule_type = "cosine"
+        self.args.warmup_ratio = 0.0
+        self.scheduler = get_scheduler(
+            args=self.args,
+            optimizer=self.optimizer,
+            num_samples=len(self.train_loader.dataset)
+        )
+        
+        # Adjust loss function weights for node-focused training
+        print("[INFO] Adjusting loss weights for node-focused training")
+        self.criterion.region_weight = 0.0
+        self.criterion.node_loss_weight = 1.0
+        self.gradnorm_enabled = False
+        
+        # Reset training history for finetuning
+        self.train_history = []
+        self.val_history = []
+        
+        # Update model save paths for finetuning
+        self.best_finetuned_model_path = self.model_dir / "best_finetuned_model.bin"
+        self.last_finetuned_model_path = self.model_dir / "last_finetuned_model.bin"
+        
+        print("[INFO] Finetune setup completed. Use train() method to start finetuning.")
+        
+        # Start finetuning training loop
+        self._finetune_train()
+        
+        print("\n" + "="*80)
+        print(f"[INFO] Evaluating finetuned model on test set (k={self.args.k})...")
+        results = evaluate_model(
+            model_path=self.best_finetuned_model_path,
+            device_id=self.args.device_id,
+            radius=self.args.radius,
+            k=self.args.k,
+            verbose=True,
+            split="test",
+            encoder=self.args.encoder
+        )
+
+    def _finetune_train(self):
+        """Training loop specifically for finetuning."""
+        print("[INFO] Starting finetune training loop...")
+        
+        self.model.to(self.device)
+        # Also move loss function to device (important for GradNorm parameters)
+        self.criterion.to(self.device)
+        
+        # Initialize tracking variables
+        best_val_auprc = 0.0
+        patience_counter = 0  # No initial patience for finetuning
+        start_time = time.time()
+        
+        # Use fewer epochs for finetuning
+        finetune_epochs = self.args.num_epoch  # Max 60 epochs for finetuning
+        
+        for epoch in range(finetune_epochs):
+            print(f"\n=== Finetune Epoch {epoch + 1}/{finetune_epochs} ===")
+            
+            # Training phase
+            train_metrics = self._train_epoch(epoch)
+            self.train_history.append(train_metrics)
+            
+            # Validation phase
+            if self.val_loader:
+                val_metrics = self._validate_epoch(epoch)
+                self.val_history.append(val_metrics)
+                
+                # Check for improvement (focus on node metrics)
+                current_auprc = val_metrics['node_auprc']
+                
+                improved = False
+                
+                # Save best AUPRC model
+                if current_auprc > best_val_auprc:
+                    best_val_auprc = current_auprc
+                    print(f"[INFO] New best AUPRC: {best_val_auprc:.4f} - Finetuned model saved")
+                    self.model.save(self.best_finetuned_model_path, threshold=val_metrics['threshold'])
+                    improved = True
+                
+                # Early stopping logic (shorter patience for finetuning)
+                if improved:
+                    patience_counter = 0
+                else:
+                    patience_counter += 1
+                    print(f"[INFO] No improvement for {patience_counter}/{min(self.patience, 10)} epochs")
+                
+                if patience_counter >= min(self.patience, 10):  # Shorter patience
+                    print(f"[INFO] Early stopping triggered after {epoch + 1} epochs")
+                    break
+            
+            # Save last model
+            self.model.save(self.last_finetuned_model_path)
+        
+        end_time = time.time()
+        print(f"\n[INFO] Finetuning completed in {end_time - start_time:.2f} seconds")
+        print(f"[INFO] Best validation AUPRC: {best_val_auprc:.4f}")
+        
+        # Save training history
+        self._save_training_history()
+
+    def _train_epoch(self, epoch):
+        """Train for one epoch."""
+        self.model.train()
+        
+        # Initialize accumulators for loss components and predictions
+        loss_accumulators = defaultdict(float)
+        all_global_preds = []
+        all_global_labels = []
+        all_node_preds = []
+        all_node_labels = []
+        
+        pbar = tqdm(self.train_loader, desc=f"Training Epoch {epoch + 1}")
+        
+        for batch_idx, batch in enumerate(pbar):
+            batch = batch.to(self.device)
+            
+            # Prepare targets
+            targets = {
+                'y': _region_target(batch, self.region_target),
+                'y_node': batch.y_node
+            }
+            
+            # Forward pass
+            if self.mixed_precision:
+                with autocast('cuda'):
+                    outputs = self.model(batch)
+                    if self.gradnorm_enabled:
+                        loss, loss_dict, individual_losses = self.criterion(
+                            outputs, targets, batch.batch, return_individual_losses=True,
+                            groups=_group_ids(batch, self.device), edge_index=getattr(batch, 'edge_index', None),
+                            cover_groups=_cover_ids(self.model, batch, self.device, self.criterion),
+                                                        div_node_preds=_div_preds(self.model, batch, self.criterion))
+                    else:
+                        loss, loss_dict = self.criterion(outputs, targets, batch.batch,
+                                                        groups=_group_ids(batch, self.device),
+                                                        edge_index=getattr(batch, 'edge_index', None),
+                                                        cover_groups=_cover_ids(self.model, batch, self.device, self.criterion),
+                                                        div_node_preds=_div_preds(self.model, batch, self.criterion))
+                
+                # Check for NaN/Inf in loss
+                if torch.isnan(loss) or torch.isinf(loss):
+                    # print(f"[WARNING] NaN/Inf loss detected at batch {batch_idx}, skipping batch")
+                    continue
+                
+                # Backward pass and GradNorm update
+                self.optimizer.zero_grad()
+                
+                # GradNorm update BEFORE main backward to preserve computation graph  
+                if self.gradnorm_enabled and self.gradnorm_step_counter % self.gradnorm_update_freq == 0:
+                    # Update GradNorm weights first
+                    self.task_weight_optimizer.zero_grad()
+                    gradnorm_info = self.criterion.update_gradnorm_weights(individual_losses, self.model)
+                    if gradnorm_info:
+                        loss_dict.update(gradnorm_info)
+                    self.task_weight_optimizer.step()
+                
+                # Main backward pass
+                self.scaler.scale(loss).backward()
+                
+                # Gradient clipping
+                self.scaler.unscale_(self.optimizer)
+                torch.nn.utils.clip_grad_norm_(self.model.parameters(), self.max_grad_norm)
+                
+                self.scaler.step(self.optimizer)
+                self.scaler.update()
+            else:
+                outputs = self.model(batch)
+                if self.gradnorm_enabled:
+                    loss, loss_dict, individual_losses = self.criterion(outputs, targets, batch.batch, return_individual_losses=True,
+                                                                     edge_index=getattr(batch, 'edge_index', None),
+                                                                     cover_groups=_cover_ids(self.model, batch, self.device, self.criterion),
+                                                        div_node_preds=_div_preds(self.model, batch, self.criterion))
+                else:
+                    loss, loss_dict = self.criterion(outputs, targets, batch.batch, edge_index=getattr(batch, 'edge_index', None),
+                                                     cover_groups=_cover_ids(self.model, batch, self.device, self.criterion),
+                                                        div_node_preds=_div_preds(self.model, batch, self.criterion))
+                
+                # Check for NaN/Inf in loss
+                if torch.isnan(loss) or torch.isinf(loss):
+                    # print(f"[WARNING] NaN/Inf loss detected at batch {batch_idx}, skipping batch")
+                    continue
+                
+                # Backward pass and GradNorm update
+                self.optimizer.zero_grad()
+                loss.backward(retain_graph=self.gradnorm_enabled)
+                
+                # GradNorm update BEFORE main backward to preserve computation graph
+                if self.gradnorm_enabled and self.gradnorm_step_counter % self.gradnorm_update_freq == 0:
+                    # Update GradNorm weights first
+                    self.task_weight_optimizer.zero_grad()
+                    gradnorm_info = self.criterion.update_gradnorm_weights(individual_losses, self.model)
+                    if gradnorm_info:
+                        loss_dict.update(gradnorm_info)
+                    self.task_weight_optimizer.step()
+                
+                # Gradient clipping
+                torch.nn.utils.clip_grad_norm_(self.model.parameters(), self.max_grad_norm)
+                
+                self.optimizer.step()
+                if hasattr(self.scheduler, 'step'):
+                    self.scheduler.step()
+            
+            # Update GradNorm step counter
+            if self.gradnorm_enabled:
+                self.gradnorm_step_counter += 1
+            
+            # Accumulate loss components from loss_dict
+            for key, value in loss_dict.items():
+                if key.startswith('loss/'):
+                    loss_accumulators[key] += value
+            
+            # Extract predictions from loss_dict (already detached)
+            global_preds = torch.sigmoid(loss_dict['logits/global']).cpu().numpy()
+            global_labels = batch.y.detach().cpu().numpy()
+            node_preds = torch.sigmoid(loss_dict['logits/node']).cpu().numpy()
+            node_labels = batch.y_node.detach().cpu().numpy()
+            
+            all_global_preds.extend(global_preds)
+            all_global_labels.extend(global_labels)
+            all_node_preds.extend(node_preds)
+            all_node_labels.extend(node_labels)
+            
+            # Update progress bar with detailed loss info
+            pbar.set_postfix({
+                'Total': f"{loss_dict['loss/total']:.4f}",
+                'Region': f"{loss_dict['loss/region']:.4f}",
+                'Node': f"{loss_dict['loss/node']:.4f}",
+                'LR': f"{self.optimizer.param_groups[0]['lr']:.2e}",
+                'RW': f"{loss_dict['loss/region_weight']:.3f}" if self.gradnorm_enabled else "",
+                'NW': f"{loss_dict['loss/node_weight']:.3f}" if self.gradnorm_enabled else ""
+            })
+        
+        # Calculate average loss components
+        num_batches = len(self.train_loader)
+        avg_losses = {key: value / num_batches for key, value in loss_accumulators.items()}
+        
+        # Convert to numpy arrays
+        all_global_preds = np.array(all_global_preds)
+        all_global_labels = np.array(all_global_labels)
+        all_node_preds = np.array(all_node_preds)
+        all_node_labels = np.array(all_node_labels)
+        
+        # Calculate metrics
+        graph_metrics = calculate_graph_metrics(all_global_preds, all_global_labels, self.threshold)
+        node_metrics = calculate_node_metrics(all_node_preds, all_node_labels, find_threshold=False)
+        
+        # Combine all metrics
+        metrics = {
+            'lr': self.optimizer.param_groups[0]['lr'],
+            **avg_losses,  # Include all loss components
+        }
+        
+        # Add prefixed metrics
+        for k, v in graph_metrics.items():
+            metrics[f'graph_{k}'] = v
+        for k, v in node_metrics.items():
+            metrics[f'node_{k}'] = v
+        
+        # Print epoch summary with detailed loss breakdown
+        print(format_loss_info(avg_losses, "Train Loss - "))
+        print(f"Train Graph MCC: {graph_metrics['mcc']:.4f}, F1: {graph_metrics['f1']:.4f}, Recall: {graph_metrics['recall']:.4f}, Precision: {graph_metrics['precision']:.4f}")
+        print(f"Train Node AUPRC: {node_metrics['auprc']:.4f}, AUROC: {node_metrics['auroc']:.4f}, F1: {node_metrics['f1']:.4f} (threshold: {node_metrics['threshold_used']:.3f})")
+        
+        # Print GradNorm info if enabled
+        if self.gradnorm_enabled:
+            print(f"GradNorm Weights - Region: {avg_losses.get('loss/region_weight', 1.0):.3f}, Node: {avg_losses.get('loss/node_weight', 1.0):.3f}")
+            if 'gradnorm/region_grad_norm' in avg_losses:
+                print(f"GradNorm Info - Region GradNorm: {avg_losses.get('gradnorm/region_grad_norm', 0):.4f}, Node GradNorm: {avg_losses.get('gradnorm/node_grad_norm', 0):.4f}")
+        
+        return metrics
+
+    def _validate_epoch(self, epoch):
+        """Validate for one epoch."""
+        self.model.eval()
+        
+        # Initialize accumulators for loss components and predictions
+        loss_accumulators = defaultdict(float)
+        all_global_preds = []
+        all_global_labels = []
+        all_node_preds = []
+        all_node_labels = []
+        
+        with torch.no_grad():
+            pbar = tqdm(self.val_loader, desc=f"Validation Epoch {epoch + 1}")
+            
+            for batch in pbar:
+                batch = batch.to(self.device)
+                
+                # Prepare targets
+                targets = {
+                    'y': _region_target(batch, self.region_target),
+                    'y_node': batch.y_node
+                }
+                
+                # Forward pass
+                if self.mixed_precision:
+                    with autocast('cuda'):
+                        outputs = self.model(batch)
+                        loss, loss_dict = self.criterion(outputs, targets, batch.batch,
+                                                        groups=_group_ids(batch, self.device),
+                                                        edge_index=getattr(batch, 'edge_index', None),
+                                                        cover_groups=_cover_ids(self.model, batch, self.device, self.criterion),
+                                                        div_node_preds=_div_preds(self.model, batch, self.criterion))
+                else:
+                    outputs = self.model(batch)
+                    loss, loss_dict = self.criterion(outputs, targets, batch.batch, edge_index=getattr(batch, 'edge_index', None),
+                                                     cover_groups=_cover_ids(self.model, batch, self.device, self.criterion),
+                                                        div_node_preds=_div_preds(self.model, batch, self.criterion))
+                
+                # Accumulate loss components from loss_dict
+                for key, value in loss_dict.items():
+                    if key.startswith('loss/'):
+                        loss_accumulators[key] += value
+                
+                # Extract predictions from loss_dict (already detached)
+                global_preds = torch.sigmoid(loss_dict['logits/global']).cpu().numpy()
+                global_labels = batch.y.detach().cpu().numpy()
+                node_preds = torch.sigmoid(loss_dict['logits/node']).cpu().numpy()
+                node_labels = batch.y_node.detach().cpu().numpy()
+                
+                all_global_preds.extend(global_preds)
+                all_global_labels.extend(global_labels)
+                all_node_preds.extend(node_preds)
+                all_node_labels.extend(node_labels)
+                
+                # Update progress bar with detailed loss info
+                pbar.set_postfix({
+                    'Total': f"{loss_dict['loss/total']:.4f}",
+                    'Region': f"{loss_dict['loss/region']:.4f}",
+                    'Node': f"{loss_dict['loss/node']:.4f}"
+                })
+        
+        # Calculate average loss components
+        num_batches = len(self.val_loader)
+        avg_losses = {key: value / num_batches for key, value in loss_accumulators.items()}
+        
+        # Convert to numpy arrays
+        all_global_preds = np.array(all_global_preds)
+        all_global_labels = np.array(all_global_labels)
+        all_node_preds = np.array(all_node_preds)
+        all_node_labels = np.array(all_node_labels)
+        
+        # Calculate metrics
+        graph_metrics = calculate_graph_metrics(all_global_preds, all_global_labels, self.threshold)
+        node_metrics = calculate_node_metrics(all_node_preds, all_node_labels, find_threshold=True)
+        
+        # Combine all metrics
+        metrics = {
+            'epoch': epoch,
+            **avg_losses,  # Include all loss components
+        }
+        
+        # Add prefixed metrics
+        for k, v in graph_metrics.items():
+            metrics[f'graph_{k}'] = v
+        for k, v in node_metrics.items():
+            metrics[f'node_{k}'] = v
+        metrics['threshold'] = node_metrics['threshold_used']
+        
+        # Print epoch summary with detailed loss breakdown
+        print(format_loss_info(avg_losses, "Val Loss - "))
+        print(f"Val Graph MCC: {graph_metrics['mcc']:.4f}, F1: {graph_metrics['f1']:.4f}, Recall: {graph_metrics['recall']:.4f}, Precision: {graph_metrics['precision']:.4f}")
+        print(f"Val Node AUPRC: {node_metrics['auprc']:.4f}, AUROC: {node_metrics['auroc']:.4f}, F1: {node_metrics['f1']:.4f}, MCC: {node_metrics['mcc']:.4f}, Precision: {node_metrics['precision']:.4f}, Recall: {node_metrics['recall']:.4f} (threshold: {node_metrics['threshold_used']:.3f})")
+        
+        return metrics
+    def _find_optimal_k(self):
+        """
+        Find the optimal k value by evaluating different k values on the validation set.
+        Uses the best MCC model and finds k that maximizes MCC on validation set.
+        
+        Returns:
+            int: Optimal k value that maximizes MCC on validation set
+        """
+        print("[INFO] Testing k values [1, 2, 3, 4, 5, 6, 7] on validation set...")
+        
+        # Check if we have a validation set
+        use_val_split = getattr(self.args, 'val', False)
+        if not use_val_split or self.val_loader is None:
+            print("[WARNING] No validation set available. Using default k value.")
+            return self.args.k
+        
+        # Use best MCC model for k optimization
+        model_path = self.best_mcc_model_path
+        if not model_path.exists():
+            print("[WARNING] Best MCC model not found. Using default k value.")
+            return self.args.k
+        
+        # Extract antigens from validation dataset
+        val_antigens = extract_antigens_from_dataset(self.val_loader.dataset)
+        
+        k_values = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14]
+        k_results = {}
+        
+        print(f"[INFO] Evaluating {len(val_antigens)} validation antigens with different k values...")
+        
+        for k in k_values:
+            try:
+                print(f"\n[INFO] Testing k={k}...")
+                results = evaluate_model(
+                    model_path=model_path,
+                    device_id=self.args.device_id,
+                    radius=getattr(self.args, 'radius', 18.0),
+                    threshold=self.best_threshold,
+                    k=k,
+                    verbose=False,  # Reduce verbosity for k search
+                    split="val",  # This will be overridden by antigens parameter
+                    antigens=val_antigens,
+                    encoder=self.args.encoder,
+                    save_results=False  # Don't save intermediate results
+                )
+                
+                # Use voted MCC as the metric for k optimization
+                mcc = results['voted_metrics']['mcc']
+                k_results[k] = {
+                    'mcc': mcc,
+                    'f1': results['voted_metrics']['f1'],
+                    'precision': results['voted_metrics']['precision'],
+                    'recall': results['voted_metrics']['recall'],
+                    'auprc': results['probability_metrics']['auprc']
+                }
+                
+                print(f"k={k}: MCC={mcc:.4f}, F1={results['voted_metrics']['f1']:.4f}, AUPRC={results['probability_metrics']['auprc']:.4f}")
+                
+            except Exception as e:
+                print(f"[WARNING] Failed to evaluate k={k}: {str(e)}")
+                k_results[k] = {'mcc': 0.0, 'f1': 0.0, 'precision': 0.0, 'recall': 0.0, 'auprc': 0.0}
+        
+        # Find k with maximum MCC
+        if k_results:
+            # Filter out any k values with MCC <= 0 (likely errors)
+            valid_k_results = {k: v for k, v in k_results.items() if v['mcc'] > 0}
+            
+            if valid_k_results:
+                optimal_k = max(valid_k_results.keys(), key=lambda k: valid_k_results[k]['mcc'])
+                optimal_mcc = valid_k_results[optimal_k]['mcc']
+                
+                print(f"\n[INFO] K-value optimization results:")
+                print(f"{'K':<3} {'MCC':<8} {'F1':<8} {'Precision':<10} {'Recall':<8} {'AUPRC':<8}")
+                print("-" * 55)
+                for k in k_values:
+                    if k in k_results:
+                        results = k_results[k]
+                        marker = " *" if k == optimal_k and k in valid_k_results else "  "
+                        status = "(BEST)" if k == optimal_k and k in valid_k_results else "(ERROR)" if results['mcc'] <= 0 else ""
+                        print(f"{k:<3} {results['mcc']:<8.4f} {results['f1']:<8.4f} {results['precision']:<10.4f} {results['recall']:<8.4f} {results['auprc']:<8.4f}{marker} {status}")
+                
+                print(f"\n[INFO] Optimal k={optimal_k} with MCC={optimal_mcc:.4f}")
+                
+                # Check if optimal k is significantly better than default k
+                if self.args.k in valid_k_results:
+                    default_mcc = valid_k_results[self.args.k]['mcc']
+                    improvement = optimal_mcc - default_mcc
+                    if improvement > 0.01:  # Significant improvement threshold
+                        print(f"[INFO] Optimal k provides {improvement:.4f} MCC improvement over default k={self.args.k}")
+                    elif improvement < -0.01:
+                        print(f"[INFO] Default k={self.args.k} performs {-improvement:.4f} MCC better than optimal k")
+                    else:
+                        print(f"[INFO] Similar performance between optimal k and default k (difference: {improvement:.4f})")
+                
+                # Save k optimization results
+                self._save_k_optimization_results(k_results, optimal_k)
+                
+                return optimal_k
+            else:
+                print("[WARNING] All k values produced invalid results (MCC <= 0). Using default k value.")
+                return self.args.k
+        else:
+            print("[WARNING] No valid k results found. Using default k value.")
+            return self.args.k
+
+    def _save_k_optimization_results(self, k_results, optimal_k):
+        """Save k optimization results to file."""
+        try:
+            import json
+            from datetime import datetime
+            
+            k_optimization_file = self.results_dir / "k_optimization_results.json"
+            
+            # Calculate some summary statistics
+            valid_results = {k: v for k, v in k_results.items() if v['mcc'] > 0}
+            mcc_values = [v['mcc'] for v in valid_results.values()] if valid_results else []
+            
+            optimization_results = {
+                'timestamp': datetime.now().isoformat(),
+                'default_k': self.args.k,
+                'optimal_k': optimal_k,
+                'k_tested': [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14],
+                'k_results': k_results,
+                'validation_antigens_count': len(extract_antigens_from_dataset(self.val_loader.dataset)) if self.val_loader else 0,
+                'optimization_metric': 'voted_mcc',
+                'summary': {
+                    'num_valid_k': len(valid_results),
+                    'best_mcc': max(mcc_values) if mcc_values else 0.0,
+                    'worst_mcc': min(mcc_values) if mcc_values else 0.0,
+                    'avg_mcc': sum(mcc_values) / len(mcc_values) if mcc_values else 0.0,
+                    'mcc_std': np.std(mcc_values) if len(mcc_values) > 1 else 0.0,
+                    'optimal_k_differs_from_default': optimal_k != self.args.k
+                }
+            }
+            
+            with open(k_optimization_file, 'w') as f:
+                json.dump(optimization_results, f, indent=2)
+            
+            print(f"[INFO] K optimization results saved to {k_optimization_file}")
+            
+        except Exception as e:
+            print(f"[WARNING] Failed to save k optimization results: {str(e)}")
+            
+    def _save_training_history(self):
+        """Save training history to file and generate loss plots."""
+        history = {
+            'train_history': self.convert_to_serializable(self.train_history),
+            'val_history': self.convert_to_serializable(self.val_history)
+        }
+        
+        history_file = self.results_dir / "training_history.json"
+        with open(history_file, 'w') as f:
+            json.dump(history, f, indent=2)
+        
+        print(f"[INFO] Training history saved to {history_file}")
+        
+        # Generate loss plots
+        self._plot_training_curves()
+
+    def _plot_training_curves(self):
+        """Generate and save training curves for losses."""
+        if not self.train_history:
+            print("[WARNING] No training history to plot")
+            return
+        
+        # Extract epochs and loss data
+        train_epochs = list(range(1, len(self.train_history) + 1))
+        train_total_loss = [h.get('loss/total', 0) for h in self.train_history]
+        train_region_loss = [h.get('loss/region', 0) for h in self.train_history]
+        train_node_loss = [h.get('loss/node', 0) for h in self.train_history]
+        
+        # Create subplots
+        fig, axes = plt.subplots(2, 2, figsize=(15, 10))
+        fig.suptitle('Training and Validation Loss Curves', fontsize=16, fontweight='bold')
+        
+        # Plot total loss
+        axes[0, 0].plot(train_epochs, train_total_loss, 'b-', label='Train', linewidth=2, marker='o', markersize=3)
+        if self.val_history:
+            val_epochs = list(range(1, len(self.val_history) + 1))
+            val_total_loss = [h.get('loss/total', 0) for h in self.val_history]
+            axes[0, 0].plot(val_epochs, val_total_loss, 'r-', label='Validation', linewidth=2, marker='s', markersize=3)
+        axes[0, 0].set_title('Total Loss', fontweight='bold')
+        axes[0, 0].set_xlabel('Epoch')
+        axes[0, 0].set_ylabel('Loss')
+        axes[0, 0].legend()
+        axes[0, 0].grid(True, alpha=0.3)
+        
+        # Plot region loss (global loss)
+        axes[0, 1].plot(train_epochs, train_region_loss, 'b-', label='Train', linewidth=2, marker='o', markersize=3)
+        if self.val_history:
+            val_region_loss = [h.get('loss/region', 0) for h in self.val_history]
+            axes[0, 1].plot(val_epochs, val_region_loss, 'r-', label='Validation', linewidth=2, marker='s', markersize=3)
+        axes[0, 1].set_title('Region Loss (Global)', fontweight='bold')
+        axes[0, 1].set_xlabel('Epoch')
+        axes[0, 1].set_ylabel('Loss')
+        axes[0, 1].legend()
+        axes[0, 1].grid(True, alpha=0.3)
+        
+        # Plot node loss
+        axes[1, 0].plot(train_epochs, train_node_loss, 'b-', label='Train', linewidth=2, marker='o', markersize=3)
+        if self.val_history:
+            val_node_loss = [h.get('loss/node', 0) for h in self.val_history]
+            axes[1, 0].plot(val_epochs, val_node_loss, 'r-', label='Validation', linewidth=2, marker='s', markersize=3)
+        axes[1, 0].set_title('Node Loss', fontweight='bold')
+        axes[1, 0].set_xlabel('Epoch')
+        axes[1, 0].set_ylabel('Loss')
+        axes[1, 0].legend()
+        axes[1, 0].grid(True, alpha=0.3)
+        
+        # Plot combined comparison
+        axes[1, 1].plot(train_epochs, train_total_loss, 'b-', label='Train Total', linewidth=2, alpha=0.8)
+        axes[1, 1].plot(train_epochs, train_region_loss, 'g-', label='Train Region', linewidth=2, alpha=0.8)
+        axes[1, 1].plot(train_epochs, train_node_loss, 'orange', label='Train Node', linewidth=2, alpha=0.8)
+        if self.val_history:
+            axes[1, 1].plot(val_epochs, val_total_loss, 'r--', label='Val Total', linewidth=2, alpha=0.8)
+            axes[1, 1].plot(val_epochs, val_region_loss, 'cyan', linestyle='--', label='Val Region', linewidth=2, alpha=0.8)
+            axes[1, 1].plot(val_epochs, val_node_loss, 'magenta', linestyle='--', label='Val Node', linewidth=2, alpha=0.8)
+        axes[1, 1].set_title('All Losses Comparison', fontweight='bold')
+        axes[1, 1].set_xlabel('Epoch')
+        axes[1, 1].set_ylabel('Loss')
+        axes[1, 1].legend()
+        axes[1, 1].grid(True, alpha=0.3)
+        
+        # Adjust layout
+        plt.tight_layout()
+        
+        # Save the plot
+        plot_file = self.results_dir / "training_loss_curves.png"
+        plt.savefig(plot_file, dpi=300, bbox_inches='tight')
+        plt.close()
+        
+        print(f"[INFO] Training loss curves saved to {plot_file}")
+        
+        # Also create individual plots for better readability
+        self._plot_individual_loss_curves()
+
+    def _plot_individual_loss_curves(self):
+        """Generate individual loss curve plots for each loss type."""
+        if not self.train_history:
+            return
+        
+        # Extract epochs and loss data
+        train_epochs = list(range(1, len(self.train_history) + 1))
+        loss_types = [
+            ('total', 'Total Loss'),
+            ('region', 'Region Loss (Global)'),
+            ('node', 'Node Loss')
+        ]
+        
+        for loss_key, loss_title in loss_types:
+            fig, ax = plt.subplots(1, 1, figsize=(10, 6))
+            
+            # Training loss
+            train_loss = [h.get(f'loss/{loss_key}', 0) for h in self.train_history]
+            ax.plot(train_epochs, train_loss, 'b-', label='Training', linewidth=2.5, marker='o', markersize=4)
+            
+            # Validation loss
+            if self.val_history:
+                val_epochs = list(range(1, len(self.val_history) + 1))
+                val_loss = [h.get(f'loss/{loss_key}', 0) for h in self.val_history]
+                ax.plot(val_epochs, val_loss, 'r-', label='Validation', linewidth=2.5, marker='s', markersize=4)
+            
+            # Formatting
+            ax.set_title(f'{loss_title} Over Training', fontsize=14, fontweight='bold')
+            ax.set_xlabel('Epoch', fontsize=12)
+            ax.set_ylabel('Loss', fontsize=12)
+            ax.legend(fontsize=11)
+            ax.grid(True, alpha=0.3)
+            
+            # Add some styling
+            ax.spines['top'].set_visible(False)
+            ax.spines['right'].set_visible(False)
+            ax.spines['left'].set_linewidth(0.5)
+            ax.spines['bottom'].set_linewidth(0.5)
+            
+            # Save individual plot
+            plot_file = self.results_dir / f"{loss_key}_loss_curve.png"
+            plt.tight_layout()
+            plt.savefig(plot_file, dpi=300, bbox_inches='tight')
+            plt.close()
+            
+            print(f"[INFO] {loss_title} curve saved to {plot_file}")
+
+    def save_config(self):
+        """Save training configuration to JSON file."""
+        config = {
+            'model_config': self.model.get_config(),  # Use model's get_config method
+            'training_config': {
+                'num_epoch': self.args.num_epoch,
+                'batch_size': self.args.batch_size,
+                'lr': self.args.lr,
+                'weight_decay': self.args.weight_decay,
+                'patience': self.args.patience,
+                'threshold': self.args.threshold,
+                'mixed_precision': self.args.mixed_precision,
+                'device_id': self.args.device_id
+            },
+            'data_config': {
+                'radii': self.args.radii,
+                'zero_ratio': self.args.zero_ratio,
+                'undersample': self.args.undersample,
+                'seed': self.args.seed
+            },
+            'loss_config': {
+                'region_loss_type': self.args.region_loss_type,
+                'reg_weight': self.args.reg_weight,
+                'cls_type': self.args.cls_type,
+                'gamma_high_cls': self.args.gamma_high_cls,
+                'regression_type': self.args.regression_type,
+                'node_loss_type': self.args.node_loss_type,
+                'alpha': self.args.alpha,
+                'gamma': self.args.gamma,
+                'pos_weight': self.args.pos_weight,
+                'node_loss_weight': self.args.node_loss_weight,
+                'region_weight': self.args.region_weight,
+                'consistency_weight': self.args.consistency_weight,
+                'consistency_type': self.args.consistency_type,
+                'label_smoothing': self.args.label_smoothing,
+                'gradnorm': getattr(self.args, 'gradnorm', False),
+                'gradnorm_alpha': getattr(self.args, 'gradnorm_alpha', 1.5),
+                'gradnorm_update_freq': getattr(self.args, 'gradnorm_update_freq', 10)
+            }
+        }
+        
+        config_file = self.model_dir / "config.json"
+        with open(config_file, 'w') as f:
+            json.dump(config, f, indent=2)
+        
+        print(f"[INFO] Configuration saved to {config_file}")
